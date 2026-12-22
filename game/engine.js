@@ -1,39 +1,59 @@
 "use strict";
-/* BotArena engine: deterministic sealed-bid delivery-order duels.
-   Pure logic, no network, no DOM. Loads as a classic script in the
-   browser (global BotArena) and under Node via vm/fs in tests. */
-(function (root) {
-  var ORDERS_PER_DUEL = 30;
-  var START_CAPACITY = 24;
-  var COST_PER_UNIT = 3;
+/*
+ * BotArena core rules, as a classic browser script (window.BotArena) that
+ * also loads under Node's vm for the test suite. Pure computation only:
+ * no DOM, no network, no ambient randomness, no clock.
+ *
+ * Duel shape: 30 orders; size 1..5; ceiling 8..28; each seat starts with
+ * 24 capacity; transporting an order costs 3 per unit. A bid must be an
+ * integer strictly above total cost, no higher than the ceiling, and the
+ * bidder must hold enough capacity. Lowest valid bid wins, ties favour
+ * seat 0. The winner pays `size` capacity and banks `bid - cost`.
+ * A duel plays the identical order list twice, seats swapped.
+ */
+(function (host) {
+  const ORDER_COUNT = 30;
+  const START_CAPACITY = 24;
+  const COST_PER_UNIT = 3;
 
-  function hashString(s) {
-    var h = 0x811c9dc5;
-    for (var i = 0; i < s.length; i++) {
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, 0x01000193) >>> 0;
+  /* String -> uint32. Djb2-style accumulation with a final mix, stable
+   * across engines because it only uses 32-bit integer arithmetic. */
+  function hashString(text) {
+    const s = String(text);
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) {
+      h = ((h << 5) + h + s.charCodeAt(i)) | 0;
     }
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x7feb352d);
+    h ^= h >>> 15;
     return h >>> 0;
   }
-  function mulberry32(a) {
-    return function () {
-      a |= 0; a = (a + 0x6d2b79f5) | 0;
-      var t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+
+  /* Small deterministic PRNG (splitmix32 expansion + xorshift step). */
+  function prng(seedText) {
+    let state = hashString(seedText) | 0;
+    return function next() {
+      state = (state + 0x9e3779b9) | 0;
+      let z = state;
+      z = Math.imul(z ^ (z >>> 16), 0x21f0aaad);
+      z = Math.imul(z ^ (z >>> 15), 0x735a2d97);
+      z ^= z >>> 15;
+      return (z >>> 0) / 4294967296;
     };
   }
-  function rngFor(seed) { return mulberry32(hashString(String(seed))); }
 
   function makeOrders(seed) {
-    var rnd = rngFor("orders:" + seed);
-    var orders = [];
-    for (var i = 0; i < ORDERS_PER_DUEL; i++) {
-      var size = 1 + Math.floor(rnd() * 5);            // 1..5
-      var ceiling = 8 + Math.floor(rnd() * 21);        // 8..28
-      orders.push({ index: i, size: size, ceiling: ceiling });
+    const rand = prng("orders#" + String(seed));
+    const list = [];
+    for (let i = 0; i < ORDER_COUNT; i++) {
+      list.push({
+        index: i,
+        size: 1 + Math.floor(rand() * 5),
+        ceiling: 8 + Math.floor(rand() * 21)
+      });
     }
-    return orders;
+    return list;
   }
 
   function bidValidity(bid, order, capacity) {
@@ -45,178 +65,280 @@
     return { valid: true, reason: "valid" };
   }
 
-  /* One leg: botSeat0 has tie priority. state exposes only what the
-     brief allows a bot to see: order size, ceiling, own capacity,
-     plus order index / orders left. */
-  function runLeg(botSeat0, botSeat1, orders) {
-    var cap = [START_CAPACITY, START_CAPACITY];
-    var score = [0, 0];
-    var bots = [botSeat0, botSeat1];
-    var events = [];
-    for (var i = 0; i < orders.length; i++) {
-      var o = orders[i];
-      var bids = [null, null], valid = [false, false], reasons = ["", ""];
-      for (var s = 0; s < 2; s++) {
-        var state = {
-          orderIndex: i, ordersLeft: orders.length - i,
-          size: o.size, ceiling: o.ceiling,
-          capacity: cap[s], cost: COST_PER_UNIT * o.size
+  function runLeg(seatZeroBot, seatOneBot, orders) {
+    const contenders = [seatZeroBot, seatOneBot];
+    const capLeft = [START_CAPACITY, START_CAPACITY];
+    const points = [0, 0];
+    const events = [];
+
+    orders.forEach(function (order, pos) {
+      const bids = [null, null];
+      const legal = [false, false];
+      const notes = ["", ""];
+
+      contenders.forEach(function (bot, seat) {
+        // Bots see only their own situation on this order.
+        const view = {
+          orderIndex: pos,
+          ordersLeft: orders.length - pos,
+          size: order.size,
+          ceiling: order.ceiling,
+          capacity: capLeft[seat],
+          cost: COST_PER_UNIT * order.size
         };
-        var bid;
-        try { bid = bots[s].bid(state); } catch (e) { bid = null; }
-        bids[s] = (bid === undefined ? null : bid);
-        var v = bidValidity(bids[s], o, cap[s]);
-        valid[s] = v.valid; reasons[s] = v.reason;
-      }
-      var winner = -1, why = "no valid bid";
-      if (valid[0] && valid[1]) {
-        if (bids[0] < bids[1]) { winner = 0; why = "lowest valid bid"; }
-        else if (bids[1] < bids[0]) { winner = 1; why = "lowest valid bid"; }
-        else { winner = 0; why = "equal bids, seat priority"; }
-      } else if (valid[0]) { winner = 0; why = "only valid bid"; }
-      else if (valid[1]) { winner = 1; why = "only valid bid"; }
-      if (winner >= 0) {
-        cap[winner] -= o.size;
-        score[winner] += bids[winner] - COST_PER_UNIT * o.size;
-      }
-      events.push({
-        index: i, size: o.size, ceiling: o.ceiling,
-        bids: bids, valid: valid, reasons: reasons,
-        winnerSeat: winner, why: why,
-        capacityAfter: cap.slice(), scoreAfter: score.slice()
+        let offered;
+        try {
+          offered = bot.bid(view);
+        } catch (err) {
+          offered = null;
+        }
+        bids[seat] = offered === undefined ? null : offered;
+        const verdict = bidValidity(bids[seat], order, capLeft[seat]);
+        legal[seat] = verdict.valid;
+        notes[seat] = verdict.reason;
       });
-    }
-    return { events: events, score: score, capacityLeft: cap };
+
+      let victor = -1;
+      let explanation = "no valid bid";
+      if (legal[0] && legal[1]) {
+        if (bids[0] <= bids[1]) {
+          victor = 0;
+          explanation = bids[0] === bids[1] ? "equal bids, seat priority" : "lowest valid bid";
+        } else {
+          victor = 1;
+          explanation = "lowest valid bid";
+        }
+      } else if (legal[0] || legal[1]) {
+        victor = legal[0] ? 0 : 1;
+        explanation = "only valid bid";
+      }
+
+      if (victor !== -1) {
+        capLeft[victor] -= order.size;
+        points[victor] += bids[victor] - COST_PER_UNIT * order.size;
+      }
+
+      events.push({
+        index: pos,
+        size: order.size,
+        ceiling: order.ceiling,
+        bids: bids.slice(),
+        valid: legal.slice(),
+        reasons: notes.slice(),
+        winnerSeat: victor,
+        why: explanation,
+        capacityAfter: capLeft.slice(),
+        scoreAfter: points.slice()
+      });
+    });
+
+    return { events: events, score: points.slice(), capacityLeft: capLeft.slice() };
   }
 
-  function logHash(log) {
-    var slim = JSON.stringify(log.legs.map(function (l) {
-      return l.events.map(function (e) {
-        return [e.size, e.ceiling, e.bids, e.winnerSeat, e.scoreAfter];
+  function eightHex(value) {
+    return ("00000000" + value.toString(16)).slice(-8);
+  }
+
+  function runDuel(firstBot, secondBot, seed) {
+    const orderList = makeOrders(seed);
+    const opener = runLeg(firstBot, secondBot, orderList);
+    const rematch = runLeg(secondBot, firstBot, orderList);
+    // Totals belong to bots, so the rematch leg's seat scores swap back.
+    const totals = [
+      opener.score[0] + rematch.score[1],
+      opener.score[1] + rematch.score[0]
+    ];
+    const record = {
+      seed: String(seed),
+      botA: firstBot.name,
+      botB: secondBot.name,
+      orders: orderList,
+      legs: [opener, rematch],
+      totals: totals,
+      winner: totals[0] === totals[1] ? "draw" : totals[0] > totals[1] ? firstBot.name : secondBot.name,
+      hash: ""
+    };
+    const fingerprint = JSON.stringify(record.legs.map(function (leg) {
+      return leg.events.map(function (ev) {
+        return [ev.size, ev.ceiling, ev.bids, ev.valid, ev.winnerSeat, ev.capacityAfter, ev.scoreAfter];
       });
     }));
-    return ("0000000" + hashString(log.seed + "|" + slim).toString(16)).slice(-8);
+    record.hash = eightHex(hashString(record.seed + "|" + record.botA + "|" + record.botB + "|" + fingerprint));
+    return record;
   }
 
-  /* Full duel: same order sequence twice, seats swapped in leg 2.
-     Totals are per bot (A/B identity), not per seat. */
-  function runDuel(botA, botB, seed) {
-    var orders = makeOrders(seed);
-    var leg1 = runLeg(botA, botB, orders);
-    var leg2 = runLeg(botB, botA, orders);
-    var totals = [leg1.score[0] + leg2.score[1], leg1.score[1] + leg2.score[0]];
-    var log = {
-      seed: String(seed), botA: botA.name, botB: botB.name,
-      orders: orders, legs: [leg1, leg2], totals: totals,
-      winner: totals[0] > totals[1] ? botA.name
-            : totals[1] > totals[0] ? botB.name : "draw"
-    };
-    log.hash = logHash(log);
-    return log;
+  /* Final guard used by every built-in bot: never emit a bid the engine
+   * would reject. Raises to just above cost when possible, else passes. */
+  function safeBid(view, wanted) {
+    if (!Number.isInteger(wanted)) return null;
+    if (view.capacity < view.size) return null;
+    let price = wanted;
+    if (price <= view.cost) price = view.cost + 1;
+    if (price > view.ceiling || price <= view.cost) return null;
+    return price;
   }
 
-  function clampBid(state, bid) {
-    if (state.capacity < state.size) return null;
-    if (bid <= state.cost) bid = state.cost + 1;
-    if (bid > state.ceiling) return null;
-    return bid;
+  function ordersLeftOf(view) {
+    return Number.isInteger(view.ordersLeft) && view.ordersLeft > 0 ? view.ordersLeft : ORDER_COUNT;
   }
 
-  var BOTS = [
-    { name: "Sprint", version: "v1", blurb: "Bids cost+1 to win volume while capacity lasts.",
-      bid: function (s) { return clampBid(s, s.cost + 1); } },
-    { name: "Marge", version: "v1", blurb: "Bids near the ceiling; passes on thin margin.",
-      bid: function (s) {
-        if (s.ceiling - s.cost < 6) return null;
-        return clampBid(s, s.ceiling - 1);
-      } },
-    { name: "Taktik", version: "v1", blurb: "Adapts margin to remaining capacity vs orders left.",
-      bid: function (s) {
-        var demand = s.ordersLeft * 3; // expected remaining size sum ~3/order
-        var scarcity = demand > 0 ? s.capacity / demand : 1;
-        var margin = scarcity > 0.8 ? 1 : scarcity > 0.45 ? 3 : 6;
-        if (s.capacity < s.size) return null;
-        if (scarcity <= 0.2 && s.ceiling - s.cost < 8) return null;
-        return clampBid(s, s.cost + margin);
-      } },
-    { name: "Zufall-fix", version: "v1", blurb: "Seeded pseudo-random bid in the valid range, sometimes passes.",
-      bid: function (s) {
-        var rnd = mulberry32(hashString(
-          "zufall:" + s.orderIndex + ":" + s.size + ":" + s.ceiling + ":" + s.capacity));
-        if (rnd() < 0.2) return null;
-        var lo = s.cost + 1;
-        if (lo > s.ceiling) return null;
-        return clampBid(s, lo + Math.floor(rnd() * (s.ceiling - lo + 1)));
-      } }
-  ];
-  /* Version variant used by the comparison screen: Taktik v2 keeps a
-     capacity reserve for late high-ceiling orders. */
-  var TAKTIK_V2 = { name: "Taktik", version: "v2",
-    blurb: "Taktik with a late-game capacity reserve.",
-    bid: function (s) {
-      if (s.ordersLeft > 8 && s.capacity - s.size < 6) return null;
-      return BOTS[2].bid(s);
-    } };
+  const sprintBot = {
+    name: "Sprint",
+    version: "v1",
+    blurb: "Chases volume at cost+1 until its capacity runs out.",
+    bid: function (view) {
+      return safeBid(view, view.cost + 1);
+    }
+  };
 
-  function roundRobin(bots, seed) {
-    var table = {};
-    bots.forEach(function (b) {
-      table[b.name] = { name: b.name, wins: 0, draws: 0, losses: 0,
-                        points: 0, scoreFor: 0, duels: 0 };
+  const margeBot = {
+    name: "Marge",
+    version: "v1",
+    blurb: "Holds out near the ceiling and skips orders with a thin margin.",
+    bid: function (view) {
+      if (view.ceiling - view.cost < 6) return null;
+      return safeBid(view, view.ceiling - 1);
+    }
+  };
+
+  function taktikPrice(view, reserveFloor) {
+    const left = ordersLeftOf(view);
+    // Mean order size is 3, so this estimates demand still to come.
+    const pressure = view.capacity / Math.max(1, left * 3);
+    let markup;
+    if (pressure >= 0.7) markup = 1;
+    else if (pressure >= 0.35) markup = 3;
+    else markup = 6;
+    if (reserveFloor > 0 && left > 8 && view.capacity - view.size < reserveFloor) return null;
+    if (pressure < 0.25 && view.ceiling - view.cost < 8) return null;
+    return safeBid(view, view.cost + markup);
+  }
+
+  const taktikBot = {
+    name: "Taktik",
+    version: "v1",
+    blurb: "Prices by remaining capacity against orders still to come.",
+    bid: function (view) {
+      return taktikPrice(view, 0);
+    }
+  };
+
+  /* v2 differs from v1 in two visible ways: it keeps a capacity reserve
+   * while many orders remain, and it demands a premium on large orders. */
+  const taktikV2Bot = {
+    name: "Taktik",
+    version: "v2",
+    blurb: "Taktik v2: reserves capacity early and charges a premium on big orders.",
+    bid: function (view) {
+      const reserved = taktikPrice(view, 7);
+      if (reserved === null) return null;
+      if (view.size >= 4) return safeBid(view, reserved + 2);
+      return reserved;
+    }
+  };
+
+  const zufallBot = {
+    name: "Zufall-fix",
+    version: "v1",
+    blurb: "Pseudo-random valid bid derived deterministically from the order view.",
+    bid: function (view) {
+      const rand = prng(
+        "zufall-fix|" + view.orderIndex + "|" + view.ordersLeft + "|" +
+        view.size + "|" + view.ceiling + "|" + view.capacity + "|" + view.cost
+      );
+      if (rand() < 0.15) return null;
+      const floor = view.cost + 1;
+      if (floor > view.ceiling || view.capacity < view.size) return null;
+      const span = view.ceiling - floor + 1;
+      return safeBid(view, floor + Math.floor(rand() * span));
+    }
+  };
+
+  const BOTS = [sprintBot, margeBot, taktikBot, zufallBot];
+
+  function roundRobin(squad, seed) {
+    const rows = squad.map(function (bot) {
+      return {
+        name: bot.name, wins: 0, draws: 0, losses: 0,
+        points: 0, scoreFor: 0, duels: 0, avgScore: 0
+      };
     });
-    for (var i = 0; i < bots.length; i++) {
-      for (var j = 0; j < bots.length; j++) {
+    for (let i = 0; i < squad.length; i++) {
+      for (let j = 0; j < squad.length; j++) {
         if (i === j) continue;
-        var log = runDuel(bots[i], bots[j], seed + ":" + i + "v" + j);
-        [[bots[i].name, log.totals[0], log.totals[1]],
-         [bots[j].name, log.totals[1], log.totals[0]]].forEach(function (side) {
-          var r = table[side[0]];
-          r.duels++; r.scoreFor += side[1];
-          if (side[1] > side[2]) { r.wins++; r.points += 3; }
-          else if (side[1] === side[2]) { r.draws++; r.points += 1; }
-          else r.losses++;
+        const duel = runDuel(squad[i], squad[j], String(seed) + ":" + i + "-vs-" + j);
+        const pairings = [
+          [i, duel.totals[0], duel.totals[1]],
+          [j, duel.totals[1], duel.totals[0]]
+        ];
+        pairings.forEach(function (entry) {
+          const row = rows[entry[0]];
+          row.duels += 1;
+          row.scoreFor += entry[1];
+          if (entry[1] > entry[2]) { row.wins += 1; row.points += 3; }
+          else if (entry[1] === entry[2]) { row.draws += 1; row.points += 1; }
+          else { row.losses += 1; }
         });
       }
     }
-    return Object.values(table).map(function (r) {
-      r.avgScore = r.duels ? Math.round((r.scoreFor / r.duels) * 100) / 100 : 0;
-      return r;
-    }).sort(function (x, y) {
-      return y.points - x.points || y.avgScore - x.avgScore;
+    rows.forEach(function (row) {
+      row.avgScore = row.duels === 0 ? 0 : Math.round((row.scoreFor / row.duels) * 100) / 100;
+    });
+    return rows.sort(function (a, b) {
+      return b.points - a.points || b.avgScore - a.avgScore;
     });
   }
 
-  /* Same opponents, same seeds: where do X and Y diverge? */
-  function compareVersions(botX, botY, opponents, seeds) {
-    var rows = [], changed = [];
-    opponents.forEach(function (opp) {
+  function compareVersions(versionX, versionY, opponents, seeds) {
+    const comparisonRows = [];
+    const divergences = [];
+    opponents.forEach(function (opponent) {
       seeds.forEach(function (seed) {
-        var lx = runDuel(botX, opp, seed);
-        var ly = runDuel(botY, opp, seed);
-        rows.push({ opponent: opp.name, seed: String(seed),
-          xScore: lx.totals[0], yScore: ly.totals[0],
-          diff: ly.totals[0] - lx.totals[0] });
-        for (var leg = 0; leg < 2; leg++) {
-          for (var i = 0; i < ORDERS_PER_DUEL; i++) {
-            var ex = lx.legs[leg].events[i], ey = ly.legs[leg].events[i];
-            if (JSON.stringify(ex.bids) !== JSON.stringify(ey.bids) ||
-                ex.winnerSeat !== ey.winnerSeat) {
-              changed.push({ opponent: opp.name, seed: String(seed),
-                leg: leg + 1, order: i, xBids: ex.bids, yBids: ey.bids,
-                xWinnerSeat: ex.winnerSeat, yWinnerSeat: ey.winnerSeat });
+        const duelX = runDuel(versionX, opponent, seed);
+        const duelY = runDuel(versionY, opponent, seed);
+        comparisonRows.push({
+          opponent: opponent.name,
+          seed: String(seed),
+          xScore: duelX.totals[0],
+          yScore: duelY.totals[0],
+          diff: duelY.totals[0] - duelX.totals[0]
+        });
+        duelX.legs.forEach(function (legX, legPos) {
+          const legY = duelY.legs[legPos];
+          legX.events.forEach(function (eventX, orderPos) {
+            const eventY = legY.events[orderPos];
+            const sameBids = JSON.stringify(eventX.bids) === JSON.stringify(eventY.bids);
+            if (!sameBids || eventX.winnerSeat !== eventY.winnerSeat) {
+              divergences.push({
+                opponent: opponent.name,
+                seed: String(seed),
+                leg: legPos + 1,
+                order: orderPos,
+                xBids: eventX.bids.slice(),
+                yBids: eventY.bids.slice(),
+                xWinnerSeat: eventX.winnerSeat,
+                yWinnerSeat: eventY.winnerSeat
+              });
             }
-          }
-        }
+          });
+        });
       });
     });
-    return { rows: rows, changedOrders: changed };
+    return { rows: comparisonRows, changedOrders: divergences };
   }
 
-  root.BotArena = {
-    ORDERS_PER_DUEL: ORDERS_PER_DUEL, START_CAPACITY: START_CAPACITY,
-    COST_PER_UNIT: COST_PER_UNIT, makeOrders: makeOrders,
-    bidValidity: bidValidity, runLeg: runLeg, runDuel: runDuel,
-    roundRobin: roundRobin, compareVersions: compareVersions,
-    BOTS: BOTS, TAKTIK_V2: TAKTIK_V2, hashString: hashString
+  host.BotArena = {
+    ORDERS_PER_DUEL: ORDER_COUNT,
+    START_CAPACITY: START_CAPACITY,
+    COST_PER_UNIT: COST_PER_UNIT,
+    makeOrders: makeOrders,
+    bidValidity: bidValidity,
+    runLeg: runLeg,
+    runDuel: runDuel,
+    roundRobin: roundRobin,
+    compareVersions: compareVersions,
+    BOTS: BOTS,
+    TAKTIK_V2: taktikV2Bot,
+    hashString: hashString
   };
 })(typeof window !== "undefined" ? window : globalThis);
