@@ -219,6 +219,10 @@
     version: "v1",
     blurb: "Prices by remaining capacity against orders still to come.",
     bid: function (view) {
+      // A ceiling only one point above cost earns a single point for the
+      // capacity spent. While many orders remain, pass and save that
+      // capacity for richer orders still to come.
+      if (view.ceiling - view.cost === 1 && ordersLeftOf(view) > 10) return null;
       return taktikPrice(view, 0);
     }
   };

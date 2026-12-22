@@ -248,6 +248,22 @@ test("built-in bots pass rather than bid illegally on impossible orders", () => 
   }
 });
 
+test("Taktik passes on a margin of exactly 1 while more than 10 orders remain", () => {
+  const taktik = BA.BOTS.find((b) => b.name === "Taktik");
+  // Size 2 costs 6; ceiling 7 leaves margin exactly 1 (one point of profit).
+  const thinEarly = { orderIndex: 5, ordersLeft: 11, size: 2, ceiling: 7, capacity: 24, cost: 6 };
+  assert.equal(taktik.bid(thinEarly), null, "saves capacity early on a one-point margin");
+  // At 10 orders left the saving rule no longer applies: it bids cost+1.
+  assert.equal(taktik.bid({ ...thinEarly, ordersLeft: 10 }), 7);
+  // A margin of 2 early is not affected by the rule.
+  assert.equal(taktik.bid({ ...thinEarly, ceiling: 8 }), 7);
+  // The pass is a legal outcome inside a duel too: no invalid bid is recorded.
+  const orders = [{ index: 0, size: 2, ceiling: 7 }];
+  const leg = BA.runLeg(taktik, stubBot("Rival", () => 7), orders);
+  // Probe the seat-0 view Taktik saw is covered above; here just check validity.
+  assert.ok(leg.events[0].bids[0] === null || leg.events[0].valid[0]);
+});
+
 test("built-in bots never emit an invalid bid across a wide seed sweep, in either seat", () => {
   const opponents = BA.BOTS;
   for (const bot of [...BA.BOTS, BA.TAKTIK_V2]) {
